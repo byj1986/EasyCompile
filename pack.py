@@ -1,5 +1,6 @@
 import argparse
 import glob
+import json
 import os
 import re
 import shutil
@@ -58,6 +59,19 @@ def is_winexe_csproj(csproj_path):
     return False
 
 
+# 查找解决方案时不进入这些目录
+_SKIP_DIRS = {
+    "build",
+    ".git",
+    ".vs",
+    ".vscode",
+    "bin",
+    "obj",
+    "bin-cursor",
+    "obj-cursor",
+}
+
+
 def _pick_sln(candidates, prefer_name):
     """从候选 .sln 中选取一个：优先与 prefer_name 同名，否则取修改时间最新。"""
     if not candidates:
@@ -73,59 +87,108 @@ def _pick_sln(candidates, prefer_name):
     return max(candidates, key=os.path.getmtime)
 
 
-def find_sln_file(start_dir):
-    """查找 .sln，供确定启动项目与 build 输出根目录。
-
-    顺序：
-    1. 当前目录下的 .sln（不递归）
-    2. 沿父目录向上查找（每层只看该层，不向下扫）——适配 VS 终端 pwd 在项目子目录、
-       .sln 在解决方案根的情况
-    3. 仍没有则在 start_dir 内递归向下查找（跳过 build）
-    同层多个时优先与 start_dir 目录名同名，否则取修改时间最新。
-    """
+def _iter_search_dirs(start_dir):
+    """按查找顺序产出目录：当前目录，再向下逐层。不向上查找，并跳过 _SKIP_DIRS。"""
     start = os.path.abspath(start_dir)
-    prefer_name = os.path.basename(start)
+    yield start
 
-    # 1) 当前目录
-    try:
-        here = [
-            os.path.join(start, f)
-            for f in os.listdir(start)
-            if f.lower().endswith(".sln")
-        ]
-    except OSError:
-        here = []
-    picked = _pick_sln(here, prefer_name)
-    if picked:
-        return picked
-
-    # 2) 向上找（与 .sln 同级放 build）
-    current = start
-    parent = os.path.dirname(current)
-    while parent and parent != current:
+    queue = [start]
+    seen = {start}
+    while queue:
+        directory = queue.pop(0)
         try:
-            names = os.listdir(parent)
+            names = os.listdir(directory)
         except OSError:
-            break
-        level = [
-            os.path.join(parent, f)
-            for f in names
-            if f.lower().endswith(".sln")
-        ]
-        # 向上时优先与「起始目录名」同名（如 QCP.Client.FOMM.sln）
-        picked = _pick_sln(level, prefer_name)
-        if picked:
-            return picked
-        current, parent = parent, os.path.dirname(parent)
+            continue
+        children = []
+        for name in names:
+            if name.lower() in _SKIP_DIRS:
+                continue
+            path = os.path.join(directory, name)
+            if os.path.isdir(path) and path not in seen:
+                children.append(path)
+        children.sort(key=lambda p: os.path.basename(p).lower())
+        for child in children:
+            seen.add(child)
+            yield child
+            queue.append(child)
 
-    # 3) 向下递归（兼容 .sln 在子目录的仓库）
-    candidates = []
-    for root, dirs, files in os.walk(start):
-        dirs[:] = [d for d in dirs if d.lower() != "build"]
-        for f in files:
-            if f.lower().endswith(".sln"):
-                candidates.append(os.path.join(root, f))
-    return _pick_sln(candidates, prefer_name)
+
+def find_slnf_csproj(start_dir):
+    """逐层查找 .slnf，直到某个筛选器能解析出 WinExe。
+
+    同一目录优先「目录名.slnf」，其余按文件名顺序。
+    该层都得不到 WinExe 时继续查找后续目录。
+    返回 (slnf 路径, csproj 路径)；全部都没有时返回 None。
+    """
+    for directory in _iter_search_dirs(start_dir):
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        prefer_name = os.path.basename(directory).lower()
+        slnfs = sorted(
+            (
+                os.path.join(directory, name)
+                for name in names
+                if os.path.splitext(name)[1].lower() == ".slnf"
+                and os.path.isfile(os.path.join(directory, name))
+            ),
+            key=lambda p: (
+                0
+                if os.path.splitext(os.path.basename(p))[0].lower() == prefer_name
+                else 1,
+                os.path.basename(p).lower(),
+            ),
+        )
+        if not slnfs:
+            continue
+        for slnf in slnfs:
+            csproj = csproj_from_slnf(slnf)
+            if csproj:
+                return slnf, csproj
+    return None
+
+
+def csproj_from_slnf(slnf_path):
+    """用 .slnf 所在目录拼上 projects 中的路径，按出现顺序返回第一个 WinExe .csproj。"""
+    slnf_dir = os.path.dirname(os.path.abspath(slnf_path))
+    try:
+        with open(slnf_path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return None
+    projects = (data.get("solution") or {}).get("projects") or []
+    for rel in projects:
+        if not isinstance(rel, str) or not rel.lower().endswith(".csproj"):
+            continue
+        rel_norm = rel.replace("\\", os.sep).replace("/", os.sep)
+        path = os.path.normpath(os.path.join(slnf_dir, rel_norm))
+        if os.path.isfile(path) and is_winexe_csproj(path):
+            return path
+    return None
+
+
+def find_sln_file(start_dir):
+    """逐层查找 .sln，遇到第一个含 .sln 的目录即停。
+
+    顺序与 find_slnf_csproj 相同：当前目录 → 向下逐层（跳过 _SKIP_DIRS）。不向上查找。
+    同一目录有多个时优先与该目录同名（如 QCP.Client.FOMM.sln），否则取修改时间最新。
+    """
+    for directory in _iter_search_dirs(start_dir):
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        slns = [
+            os.path.join(directory, name)
+            for name in names
+            if os.path.splitext(name)[1].lower() == ".sln"
+            and os.path.isfile(os.path.join(directory, name))
+        ]
+        if slns:
+            return _pick_sln(slns, os.path.basename(directory))
+    return None
 
 
 def iter_sln_csproj_paths(sln_path):
@@ -145,8 +208,9 @@ def iter_sln_csproj_paths(sln_path):
 def find_exe_csproj(solution_dir, sln_path=None):
     """查找 WinExe 的 .csproj。
 
-    优先：解析 .sln，按其中项目出现顺序取第一个 WinExe（与 VS 无 .suo 时的默认启动约定一致）。
-    回退：目录内递归查找，多个时取修改时间最新的。
+    解析已选定的 .sln，按其中项目出现顺序取第一个 WinExe。
+    该 .sln 中没有 WinExe 时直接失败，不改用同目录的其他解决方案，也不再扫描目录。
+    没有 .sln 时才回退为目录内递归查找，多个时取修改时间最新的。
     """
     if sln_path is None:
         sln_path = find_sln_file(solution_dir)
@@ -155,18 +219,19 @@ def find_exe_csproj(solution_dir, sln_path=None):
         for path in iter_sln_csproj_paths(sln_path):
             if os.path.isfile(path) and is_winexe_csproj(path):
                 return path
-        print("[提示] .sln 中未找到 WinExe 项目，回退为目录扫描")
+        print(f"[错误] 什么都没找到：{sln_path} 中没有 WinExe 项目")
+        sys.exit(1)
 
     candidates = []
     for root, dirs, files in os.walk(solution_dir):
-        dirs[:] = [d for d in dirs if d.lower() != "build"]
+        dirs[:] = [d for d in dirs if d.lower() not in _SKIP_DIRS]
         for f in files:
             if f.endswith(".csproj"):
                 path = os.path.join(root, f)
                 if is_winexe_csproj(path):
                     candidates.append(path)
     if not candidates:
-        print("[错误] 未找到 .csproj 文件")
+        print("[错误] 什么都没找到：没有可用的 .slnf、.sln 或 WinExe 项目")
         sys.exit(1)
     return max(candidates, key=os.path.getmtime)
 
@@ -395,9 +460,16 @@ def main():
     solution_dir = args.solution_dir or os.getcwd()
     print(f"[项目目录] {solution_dir}")
 
-    sln_path = find_sln_file(solution_dir)
-    csproj_file = find_exe_csproj(solution_dir, sln_path=sln_path)
-    print(f"[项目文件] {csproj_file}")
+    found = find_slnf_csproj(solution_dir)
+    if found:
+        slnf_path, csproj_file = found
+        print(f"[解决方案筛选] {slnf_path}")
+        print(f"[项目文件] {csproj_file}")
+    else:
+        print("[提示] 未从 .slnf 得到 WinExe，改用 .sln")
+        sln_path = find_sln_file(solution_dir)
+        csproj_file = find_exe_csproj(solution_dir, sln_path=sln_path)
+        print(f"[项目文件] {csproj_file}")
 
     version, file_version = read_versions(csproj_file)
     app_name = read_app_name(csproj_file)
