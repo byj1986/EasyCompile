@@ -6,8 +6,13 @@ import re
 import shutil
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
 import zipfile
+
+from project_xml import (
+    is_winexe_csproj,
+    read_app_name,
+    read_versions,
+)
 
 # .sln 中 Project 行：取相对路径（第 2 个引号字段）
 _SLN_PROJECT_RE = re.compile(
@@ -37,26 +42,6 @@ def find_7z():
         if path:
             return path
     return None
-
-
-def is_winexe_csproj(csproj_path):
-    """判断 .csproj 的 OutputType 是否为 WinExe。"""
-    try:
-        tree = ET.parse(csproj_path)
-        root_el = tree.getroot()
-        for output_type in root_el.iter():
-            if output_type.tag in (
-                "OutputType",
-                "{http://schemas.microsoft.com/developer/msbuild/2003}OutputType",
-            ):
-                if (
-                    output_type.text
-                    and output_type.text.strip().lower() == "winexe"
-                ):
-                    return True
-    except ET.ParseError:
-        return False
-    return False
 
 
 # 查找解决方案时不进入这些目录
@@ -236,65 +221,6 @@ def find_exe_csproj(solution_dir, sln_path=None):
     return max(candidates, key=os.path.getmtime)
 
 
-def read_versions(csproj_path):
-    """读取 .csproj 中的 <Version> 和 <FileVersion>，返回 (version, file_version)。
-    FileVersion 会先 strip，再去掉半角空格（如 'Patch 1' -> 'Patch1'），便于文件名等场景。"""
-    version = None
-    file_version = None
-    try:
-        tree = ET.parse(csproj_path)
-        root_el = tree.getroot()
-        for el in root_el.iter():
-            tag = el.tag.split("}")[-1] if "}" in el.tag else el.tag
-            if tag == "Version" and el.text and el.text.strip():
-                version = el.text.strip()
-            elif tag == "FileVersion" and el.text and el.text.strip():
-                file_version = el.text.strip().replace(" ", "")
-    except ET.ParseError:
-        pass
-    return version, file_version
-
-
-def read_app_name(csproj_path):
-    """从 .csproj 读取用于归档名的程序集基名。
-
-    若同时存在 <DistributionName> 与 <AssemblyName>：比较二者在文档中**最后一次**
-    出现的位置；若 DistributionName 在 AssemblyName 之后，则用 AssemblyName；
-    否则用 DistributionName。仅存在其一则用该项。值若以 .exe 结尾则去掉后缀。
-    """
-    dist_val = asm_val = None
-    dist_idx = asm_idx = -1
-    try:
-        tree = ET.parse(csproj_path)
-        root_el = tree.getroot()
-        for i, el in enumerate(root_el.iter()):
-            tag = el.tag.split("}")[-1] if "}" in el.tag else el.tag
-            if not el.text or not el.text.strip():
-                continue
-            text = el.text.strip()
-            if tag == "DistributionName":
-                dist_val, dist_idx = text, i
-            elif tag == "AssemblyName":
-                asm_val, asm_idx = text, i
-    except ET.ParseError:
-        pass
-
-    if dist_val is None and asm_val is None:
-        return None
-    if dist_val is None:
-        raw = asm_val
-    elif asm_val is None:
-        raw = dist_val
-    elif dist_idx > asm_idx:
-        raw = asm_val
-    else:
-        raw = dist_val
-
-    if raw.lower().endswith(".exe"):
-        return os.path.splitext(raw)[0]
-    return raw
-
-
 def map_display_name(app_name):
     """将 AssemblyName / 归档基名映射为发布用显示名。"""
     if not app_name:
@@ -302,20 +228,27 @@ def map_display_name(app_name):
     return _ASSEMBLY_DISPLAY_NAMES.get(app_name, app_name)
 
 
+def _read_common_model_text(csproj_path):
+    """读取主项目 Common/CommonModel.cs。文件不存在或读失败时返回 None。"""
+    common_model = os.path.join(
+        os.path.dirname(os.path.abspath(csproj_path)), "Common", "CommonModel.cs"
+    )
+    if not os.path.isfile(common_model):
+        return None
+    try:
+        with open(common_model, encoding="utf-8-sig", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
 def read_version_detail(csproj_path):
     """从主项目下 Common/CommonModel.cs 读取 Version_Detail.Prefix / Suffix。
 
     返回 (prefix, suffix)；文件不存在或解析失败时返回 (None, None)。
     """
-    common_model = os.path.join(
-        os.path.dirname(os.path.abspath(csproj_path)), "Common", "CommonModel.cs"
-    )
-    if not os.path.isfile(common_model):
-        return None, None
-    try:
-        with open(common_model, encoding="utf-8-sig", errors="replace") as f:
-            text = f.read()
-    except OSError:
+    text = _read_common_model_text(csproj_path)
+    if not text:
         return None, None
     prefix_m = _VERSION_DETAIL_PREFIX_RE.search(text)
     suffix_m = _VERSION_DETAIL_SUFFIX_RE.search(text)
@@ -371,11 +304,61 @@ def prepare_build_dir(build_dir):
     print(f"[创建] {build_dir}")
 
 
+def run_restore(csproj_file):
+    """强制还原并跳过 HTTP 缓存，让 1.0.* 重新向源要最新版本。
+
+    不传 -s。-s 会替换 NuGet.Config 里的全部源，nuget.org 上的固定版本包会失去来源。
+    --no-http-cache 作用于这次还原的全部请求，不能按单个源地址开关。
+    已写死版本的包仍用全局包缓存里的那一版，不会跟着浮动。
+    """
+    cmd = [
+        "dotnet",
+        "restore",
+        csproj_file,
+        "--force",
+        "--no-http-cache",
+    ]
+    print(f"[还原] {' '.join(cmd)}")
+    result = subprocess.run(cmd)
+    if result.returncode != 0:
+        print("[错误] 还原失败")
+        sys.exit(result.returncode)
+
+
+def print_package_versions(output_dir):
+    """打印输出目录里 QCP.Wpf.*.dll 的 FileVersion。读不到则跳过。"""
+    dlls = sorted(
+        glob.glob(os.path.join(output_dir, "QCP.Wpf.*.dll")),
+        key=lambda path: os.path.basename(path).lower(),
+    )
+    if not dlls:
+        return
+    quoted = ", ".join("'" + path.replace("'", "''") + "'" for path in dlls)
+    command = (
+        f"@({quoted}) | ForEach-Object {{ "
+        "$item = Get-Item -LiteralPath $_; "
+        "if ($item.VersionInfo.FileVersion) { "
+        "Write-Output ($item.BaseName + ' ' + $item.VersionInfo.FileVersion.Trim()) } }"
+    )
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", command],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return
+    print("[包版本] " + "; ".join(lines))
+
+
 def run_build(csproj_file, output_dir):
     cmd = [
         "dotnet",
         "build",
         csproj_file,
+        "--no-restore",
         "-p:WarningLevel=0",
         "-p:CopyPackResources=true",
         "-c",
@@ -487,9 +470,11 @@ def main():
     output_dir = os.path.join(build_dir, version_tag)
     print(f"[输出根目录] {build_root}")
 
+    run_restore(csproj_file)
     prepare_build_dir(build_dir)
     run_build(csproj_file, output_dir)
     delete_pdb(output_dir)
+    print_package_versions(output_dir)
 
     print("[编译完成]")
 
