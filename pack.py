@@ -17,6 +17,7 @@ from project_xml import (
 
 
 _YELLOW = "\033[33m"
+_IMPORTANT = "\033[1;96m"
 _RESET = "\033[0m"
 _YELLOW_LEVELS = {"警告", "错误"}
 
@@ -44,17 +45,38 @@ def _enable_windows_ansi():
 
 def _format_log(level, message, color):
     label = f"[{level}]"
+    text = f"{label} {message}"
+    if color and level == "重要信息":
+        return f"{_IMPORTANT}{text}{_RESET}"
     if color and level in _YELLOW_LEVELS:
         label = f"{_YELLOW}{label}{_RESET}"
-    return f"{label} {message}"
+        return f"{label} {message}"
+    return text
+
+
+def _console_supports_ansi():
+    if _stdout_is_console():
+        _enable_windows_ansi()
+        return True
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_ulong()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+        return True
+    except OSError:
+        return False
 
 
 def log(level, message):
-    """按日志级别打印。level 取信息、警告、错误。"""
-    color = _stdout_is_console()
-    if color:
-        _enable_windows_ansi()
-    print(_format_log(level, message, color))
+    """按日志级别打印。level 取信息、重要信息、警告、错误。"""
+    print(_format_log(level, message, _console_supports_ansi()))
 
 # .sln 中 Project 行：取相对路径（第 2 个引号字段）
 _SLN_PROJECT_RE = re.compile(
@@ -333,7 +355,6 @@ def open_build_folder(build_dir):
         folder = os.path.abspath(build_dir)
         try:
             os.startfile(folder)
-            log("信息", f"打开资源管理器: {folder}")
         except OSError as e:
             log("警告", f"无法打开资源管理器: {e}")
 
@@ -360,7 +381,7 @@ def run_restore(csproj_file):
         "--force",
         "--no-http-cache",
     ]
-    log("信息", f"还原 {' '.join(cmd)}")
+    log("信息", f"还原 {os.path.basename(csproj_file)}")
     result = subprocess.run(cmd)
     if result.returncode != 0:
         log("错误", "还原失败")
@@ -392,7 +413,7 @@ def print_package_versions(output_dir):
     lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
     if not lines:
         return
-    log("信息", "包版本 " + "; ".join(lines))
+    log("重要信息", "包版本 " + "; ".join(lines))
 
 
 def run_build(csproj_file, output_dir):
@@ -408,7 +429,7 @@ def run_build(csproj_file, output_dir):
         "-o",
         output_dir,
     ]
-    log("信息", f"编译 {' '.join(cmd)}")
+    log("信息", f"编译 {os.path.basename(csproj_file)}")
     result = subprocess.run(cmd)
     if result.returncode != 0:
         log("错误", "编译失败")
@@ -511,7 +532,6 @@ def main():
         build_root = os.path.dirname(csproj_dir) or csproj_dir
         build_dir = os.path.join(build_root, "build")
         output_dir = os.path.join(build_dir, version_tag)
-        log("信息", f"输出根目录 {build_root}")
 
         run_restore(csproj_file)
         prepare_build_dir(build_dir)

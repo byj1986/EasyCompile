@@ -75,7 +75,7 @@ def _log_head_commit(repo):
         _log("警告", "无法读取最后一条提交")
         return
     commit_time, commit_id, author, comment = parts[:4]
-    _log("信息", f"最后提交：{commit_time} {commit_id} {author} {comment}")
+    _log("重要信息", f"最后提交：{commit_time} {commit_id} {author} {comment}")
 
 
 def _has_tracked_changes(repo):
@@ -108,18 +108,16 @@ class PackBranch:
             return
         self.repo = repo
         return_ref = current or sha
-        _log("信息", f"当前分支 {label}")
+        _log("信息", f"当前分支 {label}，切换到{pack_branch}")
         if current != pack_branch and _has_tracked_changes(repo):
             _log("错误", f"工作区有未提交改动，无法切换到 {pack_branch}")
             sys.exit(1)
-        _log("信息", f"git checkout {pack_branch}")
         result = _run_git(repo, ["checkout", pack_branch])
         if result.returncode != 0:
             _log_git_failure("git checkout 失败", result)
             sys.exit(result.returncode)
         if current != pack_branch and return_ref:
             self.previous = return_ref
-        _log("信息", "git pull")
         result = _run_git(repo, ["pull"])
         if result.returncode != 0:
             _log_git_failure("git pull 失败", result)
