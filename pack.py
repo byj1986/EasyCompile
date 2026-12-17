@@ -8,11 +8,53 @@ import subprocess
 import sys
 import zipfile
 
+from git_ops import PackBranch
 from project_xml import (
     is_winexe_csproj,
     read_app_name,
     read_versions,
 )
+
+
+_YELLOW = "\033[33m"
+_RESET = "\033[0m"
+_YELLOW_LEVELS = {"警告", "错误"}
+
+
+def _stdout_is_console():
+    isatty = getattr(sys.stdout, "isatty", None)
+    return bool(isatty and isatty())
+
+
+def _enable_windows_ansi():
+    """让旧版控制台识别 ANSI 颜色。终端本身已支持时，失败也不影响输出。"""
+    if sys.platform != "win32" or not _stdout_is_console():
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except OSError:
+        pass
+
+
+def _format_log(level, message, color):
+    label = f"[{level}]"
+    if color and level in _YELLOW_LEVELS:
+        label = f"{_YELLOW}{label}{_RESET}"
+    return f"{label} {message}"
+
+
+def log(level, message):
+    """按日志级别打印。level 取信息、警告、错误。"""
+    color = _stdout_is_console()
+    if color:
+        _enable_windows_ansi()
+    print(_format_log(level, message, color))
 
 # .sln 中 Project 行：取相对路径（第 2 个引号字段）
 _SLN_PROJECT_RE = re.compile(
@@ -200,11 +242,11 @@ def find_exe_csproj(solution_dir, sln_path=None):
     if sln_path is None:
         sln_path = find_sln_file(solution_dir)
     if sln_path:
-        print(f"[解决方案] {sln_path}")
+        log("信息", f"解决方案 {sln_path}")
         for path in iter_sln_csproj_paths(sln_path):
             if os.path.isfile(path) and is_winexe_csproj(path):
                 return path
-        print(f"[错误] 什么都没找到：{sln_path} 中没有 WinExe 项目")
+        log("错误", f"什么都没找到：{sln_path} 中没有 WinExe 项目")
         sys.exit(1)
 
     candidates = []
@@ -216,7 +258,7 @@ def find_exe_csproj(solution_dir, sln_path=None):
                 if is_winexe_csproj(path):
                     candidates.append(path)
     if not candidates:
-        print("[错误] 什么都没找到：没有可用的 .slnf、.sln 或 WinExe 项目")
+        log("错误", "什么都没找到：没有可用的 .slnf、.sln 或 WinExe 项目")
         sys.exit(1)
     return max(candidates, key=os.path.getmtime)
 
@@ -281,7 +323,7 @@ def rename_archive(archive_path, new_stem):
     if os.path.exists(new_path):
         os.remove(new_path)
     os.rename(archive_path, new_path)
-    print(f"[更名] {os.path.basename(archive_path)} -> {os.path.basename(new_path)}")
+    log("信息", f"更名 {os.path.basename(archive_path)} -> {os.path.basename(new_path)}")
     return new_path
 
 
@@ -291,17 +333,17 @@ def open_build_folder(build_dir):
         folder = os.path.abspath(build_dir)
         try:
             os.startfile(folder)
-            print(f"[打开] 资源管理器: {folder}")
+            log("信息", f"打开资源管理器: {folder}")
         except OSError as e:
-            print(f"[提示] 无法打开资源管理器: {e}")
+            log("警告", f"无法打开资源管理器: {e}")
 
 
 def prepare_build_dir(build_dir):
     if os.path.exists(build_dir):
-        print(f"[清理] {build_dir}")
+        log("信息", f"清理 {build_dir}")
         shutil.rmtree(build_dir)
     os.makedirs(build_dir)
-    print(f"[创建] {build_dir}")
+    log("信息", f"创建 {build_dir}")
 
 
 def run_restore(csproj_file):
@@ -318,10 +360,10 @@ def run_restore(csproj_file):
         "--force",
         "--no-http-cache",
     ]
-    print(f"[还原] {' '.join(cmd)}")
+    log("信息", f"还原 {' '.join(cmd)}")
     result = subprocess.run(cmd)
     if result.returncode != 0:
-        print("[错误] 还原失败")
+        log("错误", "还原失败")
         sys.exit(result.returncode)
 
 
@@ -350,7 +392,7 @@ def print_package_versions(output_dir):
     lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
     if not lines:
         return
-    print("[包版本] " + "; ".join(lines))
+    log("信息", "包版本 " + "; ".join(lines))
 
 
 def run_build(csproj_file, output_dir):
@@ -366,10 +408,10 @@ def run_build(csproj_file, output_dir):
         "-o",
         output_dir,
     ]
-    print(f"[编译] {' '.join(cmd)}")
+    log("信息", f"编译 {' '.join(cmd)}")
     result = subprocess.run(cmd)
     if result.returncode != 0:
-        print("[错误] 编译失败")
+        log("错误", "编译失败")
         sys.exit(result.returncode)
 
 
@@ -388,27 +430,25 @@ def create_archive(output_dir, app_name, version_tag, build_dir, archive_format)
     if archive_format == "7z" and seven_z:
         archive_name = f"{app_name}-V{version_tag}.7z"
         archive_path = os.path.abspath(os.path.join(build_dir, archive_name))
-        print(f"[打包] {archive_path} (7z)")
+        log("信息", f"打包 {archive_path} (7z)")
         # 在 output_dir 下执行，使包内路径与 zip 一致（相对输出目录的根）
         cmd = [seven_z, "a", "-t7z", "-y", "-r", archive_path, "*"]
         result = subprocess.run(cmd, cwd=output_dir)
         if result.returncode != 0:
-            print("[错误] 7z 打包失败")
+            log("错误", "7z 打包失败")
             sys.exit(result.returncode)
     else:
         if archive_format == "7z" and not seven_z:
-            print(
-                "[提示] 打包格式为 7z，但未在 PATH 中找到 7z / 7z.exe，改用 zip 打包。"
-            )
+            log("警告", "打包格式为 7z，但未在 PATH 中找到 7z / 7z.exe，改用 zip 打包。")
         zip_name = f"{app_name}-V{version_tag}.zip"
         archive_path = os.path.abspath(os.path.join(build_dir, zip_name))
-        print(f"[打包] {archive_path} (zip)")
+        log("信息", f"打包 {archive_path} (zip)")
         with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for file_path in glob.glob(os.path.join(output_dir, "**"), recursive=True):
                 if os.path.isfile(file_path):
                     arcname = os.path.relpath(file_path, output_dir)
                     zf.write(file_path, arcname)
-    print("[打包完成]")
+    log("信息", "打包完成")
     return archive_path
 
 
@@ -441,70 +481,75 @@ def main():
     args = parser.parse_args()
 
     solution_dir = args.solution_dir or os.getcwd()
-    print(f"[项目目录] {solution_dir}")
+    log("信息", f"项目目录 {solution_dir}")
 
     found = find_slnf_csproj(solution_dir)
     if found:
         slnf_path, csproj_file = found
-        print(f"[解决方案筛选] {slnf_path}")
-        print(f"[项目文件] {csproj_file}")
+        log("信息", f"解决方案筛选 {slnf_path}")
+        log("信息", f"项目文件 {csproj_file}")
     else:
-        print("[提示] 未从 .slnf 得到 WinExe，改用 .sln")
+        log("信息", "未从 .slnf 得到 WinExe，改用 .sln")
         sln_path = find_sln_file(solution_dir)
         csproj_file = find_exe_csproj(solution_dir, sln_path=sln_path)
-        print(f"[项目文件] {csproj_file}")
+        log("信息", f"项目文件 {csproj_file}")
 
-    version, file_version = read_versions(csproj_file)
-    app_name = read_app_name(csproj_file)
-    if version:
-        version_tag = f"{version}-{file_version}" if file_version else version
-    else:
-        version_tag = os.path.splitext(os.path.basename(csproj_file))[0]
-        print(f"[提示] 未找到 <Version>，使用项目名作为文件夹名")
-    print(f"[版本] {version_tag}")
+    session = PackBranch()
+    try:
+        session.activate(os.path.dirname(os.path.abspath(csproj_file)))
+        version, file_version = read_versions(csproj_file)
+        app_name = read_app_name(csproj_file)
+        if version:
+            version_tag = f"{version}-{file_version}" if file_version else version
+        else:
+            version_tag = os.path.splitext(os.path.basename(csproj_file))[0]
+            log("警告", "未找到 <Version>，使用项目名作为文件夹名")
+        log("信息", f"版本 {version_tag}")
 
-    # 输出到 csproj 所在目录的上一级（与常见「code/*.sln + code/Project/」布局同级）
-    csproj_dir = os.path.dirname(os.path.abspath(csproj_file))
-    build_root = os.path.dirname(csproj_dir) or csproj_dir
-    build_dir = os.path.join(build_root, "build")
-    output_dir = os.path.join(build_dir, version_tag)
-    print(f"[输出根目录] {build_root}")
+        # 输出到 csproj 所在目录的上一级（与常见「code/*.sln + code/Project/」布局同级）
+        csproj_dir = os.path.dirname(os.path.abspath(csproj_file))
+        build_root = os.path.dirname(csproj_dir) or csproj_dir
+        build_dir = os.path.join(build_root, "build")
+        output_dir = os.path.join(build_dir, version_tag)
+        log("信息", f"输出根目录 {build_root}")
 
-    run_restore(csproj_file)
-    prepare_build_dir(build_dir)
-    run_build(csproj_file, output_dir)
-    delete_pdb(output_dir)
-    print_package_versions(output_dir)
+        run_restore(csproj_file)
+        prepare_build_dir(build_dir)
+        run_build(csproj_file, output_dir)
+        delete_pdb(output_dir)
+        print_package_versions(output_dir)
 
-    print("[编译完成]")
+        log("信息", "编译完成")
 
-    if args.c:
-        print("[跳过打包]")
-        return
+        if args.c:
+            log("信息", "跳过打包")
+            return
 
-    archive_path = create_archive(
-        output_dir, app_name, version_tag, build_dir, args.archive_format
-    )
-
-    # 打包后再更名：{Display}-{Prefix}V{Version}{fileversion小写}{Suffix}
-    display_name = map_display_name(app_name)
-    prefix, suffix = read_version_detail(csproj_file)
-    if display_name and version and prefix is not None:
-        release_stem = build_release_archive_stem(
-            display_name, prefix, suffix, version, file_version
+        archive_path = create_archive(
+            output_dir, app_name, version_tag, build_dir, args.archive_format
         )
-        archive_path = rename_archive(archive_path, release_stem)
-    else:
-        reasons = []
-        if not display_name:
-            reasons.append("无应用名")
-        if not version:
-            reasons.append("无 <Version>")
-        if prefix is None:
-            reasons.append("未解析 Common/CommonModel.cs 的 Version_Detail.Prefix")
-        print(f"[提示] 跳过压缩包更名（{'; '.join(reasons)}）")
 
-    open_build_folder(build_dir)
+        # 打包后再更名：{Display}-{Prefix}V{Version}{fileversion小写}{Suffix}
+        display_name = map_display_name(app_name)
+        prefix, suffix = read_version_detail(csproj_file)
+        if display_name and version and prefix is not None:
+            release_stem = build_release_archive_stem(
+                display_name, prefix, suffix, version, file_version
+            )
+            archive_path = rename_archive(archive_path, release_stem)
+        else:
+            reasons = []
+            if not display_name:
+                reasons.append("无应用名")
+            if not version:
+                reasons.append("无 <Version>")
+            if prefix is None:
+                reasons.append("未解析 Common/CommonModel.cs 的 Version_Detail.Prefix")
+            log("警告", f"跳过压缩包更名（{'; '.join(reasons)}）")
+
+        open_build_folder(build_dir)
+    finally:
+        session.restore()
 
 
 if __name__ == "__main__":
